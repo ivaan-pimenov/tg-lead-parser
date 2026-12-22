@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS seen_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_peer TEXT NOT NULL,
+    topic_id INTEGER,
+    message_id INTEGER NOT NULL,
+    matched_services TEXT NOT NULL,
+    matched_markers TEXT NOT NULL,
+    matched_keywords TEXT NOT NULL,
+    message_date_utc TEXT,
+    first_seen_at_utc TEXT NOT NULL,
+    alerted_batch_id INTEGER,
+    UNIQUE (chat_peer, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_seen_messages_batch
+    ON seen_messages (alerted_batch_id);
+
+CREATE TABLE IF NOT EXISTS alert_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    window_start_utc TEXT NOT NULL,
+    window_end_utc TEXT NOT NULL,
+    items_count INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    created_at_utc TEXT NOT NULL,
+    sent_at_utc TEXT
+);
+"""
+
+
+class Storage:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+
+    def init_schema(self) -> None:
+        with self.conn:
+            self.conn.executescript(SCHEMA_SQL)
+
+    def is_already_seen(self, chat_peer: str, message_id: int) -> bool:
+        cur = self.conn.execute(
+            "SELECT 1 FROM seen_messages WHERE chat_peer = ? AND message_id = ? LIMIT 1",
+            (chat_peer, message_id),
+        )
+        return cur.fetchone() is not None
+
+    def record_match(
+        self,
+        *,
+        chat_peer: str,
+        topic_id: int | None,
+        message_id: int,
+        services: list[str],
+        markers: list[str],
+        keywords: list[str],
+        message_date_utc: datetime | None,
+    ) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        msg_iso = message_date_utc.astimezone(timezone.utc).isoformat() if message_date_utc else None
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO seen_messages (
+                    chat_peer, topic_id, message_id,
+                    matched_services, matched_markers, matched_keywords,
+                    message_date_utc, first_seen_at_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    chat_peer,
+                    topic_id,
+                    message_id,
+                    json.dumps(services, ensure_ascii=False),
+                    json.dumps(markers, ensure_ascii=False),
+                    json.dumps(keywords, ensure_ascii=False),
+                    msg_iso,
+                    now_iso,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def create_batch(self, window_start_utc: datetime, window_end_utc: datetime, items_count: int) -> int:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT INTO alert_batches (
+                    window_start_utc, window_end_utc, items_count, status, created_at_utc
+                )
+                VALUES (?, ?, ?, 'pending', ?)
+                """,
+                (
+                    window_start_utc.astimezone(timezone.utc).isoformat(),
+                    window_end_utc.astimezone(timezone.utc).isoformat(),
+                    items_count,
+                    now_iso,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def mark_batch_sent(self, batch_id: int, message_keys: list[tuple[str, int]]) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE alert_batches SET status = 'sent', sent_at_utc = ? WHERE id = ?",
+                (now_iso, batch_id),
+            )
+            self.conn.executemany(
+                "UPDATE seen_messages SET alerted_batch_id = ? WHERE chat_peer = ? AND message_id = ?",
+                [(batch_id, peer, msg_id) for peer, msg_id in message_keys],
+            )
+
+    def mark_batch_failed(self, batch_id: int, error_message: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE alert_batches SET status = 'failed', error_message = ? WHERE id = ?",
+                (error_message[:1000], batch_id),
+            )
+
+    def close(self) -> None:
+        self.conn.close()

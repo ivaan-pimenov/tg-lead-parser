@@ -1,0 +1,16 @@
+{
+  "chats": [
+    {
+      "name": "Услуги и объявления (пример)",
+      "peer": "@example_public_channel",
+      "topic_id": null,
+      "enabled": true
+    },
+    {
+      "name": "Форум с топиками (пример)",
+      "peer": -1001234567890,
+      "topic_id": 42,
+      "enabled": true
+    }
+  ]
+}
