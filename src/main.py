@@ -18,7 +18,7 @@ from telethon.tl.types import Message, User
 
 from src.config import ChatTarget, Settings, load_chats_config, load_keywords_config
 from src.db import Storage
-from src.filters import AlertCandidate, LeadFilter, build_digest_messages
+from src.filters import AlertCandidate, FilterMatch, LeadFilter, build_digest_messages
 from src.schedule import compute_lookback_cutoff, is_within_active_window, local_now
 
 logger = logging.getLogger("tg_lead_parser")
@@ -113,6 +113,7 @@ async def _scan_chat_messages(
     cutoff_utc: datetime,
     lead_filter: LeadFilter,
     max_flood_retries: int = 3,
+    max_messages: int = 1500,
 ) -> list[AlertCandidate]:
     entity = await _fetch_entity_with_flood_guard(
         client, chat.peer, max_retries=max_flood_retries
@@ -145,35 +146,38 @@ async def _scan_chat_messages(
     while True:
         try:
             iter_kwargs: dict[str, Any] = {
-                "offset_date": cutoff_utc,
-                "reverse": True,
-                "limit": 300,
+                "limit": 200,
             }
             if valid_topic_id is not None:
                 iter_kwargs["reply_to"] = valid_topic_id
 
             found.clear()
+            fetched = 0
             async for msg in client.iter_messages(entity, **iter_kwargs):
                 if not isinstance(msg, Message):
                     continue
+                fetched += 1
+                if fetched > max_messages:
+                    logger.warning(
+                        "Reached max_messages=%s on chat '%s', stopping scan",
+                        max_messages,
+                        chat.name,
+                    )
+                    break
+
                 msg_dt = msg.date
                 if msg_dt is not None:
                     if msg_dt.tzinfo is None:
                         msg_dt = msg_dt.replace(tzinfo=timezone.utc)
                     if msg_dt < cutoff_utc:
-                        continue
-
-                msg_topic_id = _extract_topic_id(msg)
-                if valid_topic_id is not None:
-                    # Страховка: если сервер вернул сообщения вне запрошенного топика
-                    if msg_topic_id not in (valid_topic_id, msg.id):
-                        continue
+                        break
 
                 text = msg.message or ""
                 match = lead_filter.evaluate(text)
                 if match is None:
                     continue
 
+                msg_topic_id = _extract_topic_id(msg)
                 effective_topic_id = msg_topic_id or valid_topic_id
                 url = build_message_url(
                     entity=entity,
@@ -193,6 +197,13 @@ async def _scan_chat_messages(
                         message_date_utc=msg_dt,
                     )
                 )
+            logger.info(
+                "Chat '%s' (%s): fetched=%s, matched=%s",
+                chat.name,
+                chat_peer_key,
+                fetched,
+                len(found),
+            )
             return found
 
         except FloodWaitError as exc:
@@ -354,19 +365,49 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
         if inserted:
             fresh_candidates.append(item)
 
-    if not fresh_candidates:
+    # Добираем неотправленные записи из прошлых упавших батчей
+    unsent_rows = storage.get_unsent_matches(limit=200)
+    seen_keys = {(c.chat_peer, c.message_id) for c in fresh_candidates}
+    retry_candidates: list[AlertCandidate] = []
+    for row in unsent_rows:
+        key = (row["chat_peer"], row["message_id"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        msg_dt = None
+        if row["message_date_utc"]:
+            msg_dt = datetime.fromisoformat(row["message_date_utc"])
+        retry_candidates.append(
+            AlertCandidate(
+                chat_name=row["chat_peer"],
+                chat_peer=row["chat_peer"],
+                topic_id=row["topic_id"],
+                message_id=row["message_id"],
+                message_url=f"tg://openmessage?peer={row['chat_peer']}&message_id={row['message_id']}",
+                text="(повторная отправка неотправленного совпадения)",
+                match=FilterMatch(
+                    services=row["services"],
+                    markers=row["markers"],
+                    keywords=row["keywords"],
+                ),
+                message_date_utc=msg_dt,
+            )
+        )
+
+    to_send = fresh_candidates + retry_candidates
+    if not to_send:
         logger.info("No new matches in window")
         return
 
-    digests = build_digest_messages(fresh_candidates)
-    batch_id = storage.create_batch(cutoff_utc, now.astimezone(timezone.utc), len(fresh_candidates))
+    digests = build_digest_messages(to_send)
+    batch_id = storage.create_batch(cutoff_utc, now.astimezone(timezone.utc), len(to_send))
     try:
         await send_bot_messages(settings.alert_bot_token, settings.alert_target_user_id, digests)
         storage.mark_batch_sent(
             batch_id,
-            [(c.chat_peer, c.message_id) for c in fresh_candidates],
+            [(c.chat_peer, c.message_id) for c in to_send],
         )
-        logger.info("Sent batch #%s with %s matches", batch_id, len(fresh_candidates))
+        logger.info("Sent batch #%s with %s matches", batch_id, len(to_send))
     except Exception as exc:
         storage.mark_batch_failed(batch_id, str(exc))
         raise

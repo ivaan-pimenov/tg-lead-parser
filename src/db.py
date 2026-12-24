@@ -4,6 +4,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
 SCHEMA_SQL = """
@@ -94,6 +95,32 @@ class Storage:
                 ),
             )
             return cur.rowcount > 0
+
+    def get_unsent_matches(self, limit: int = 500) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            """
+            SELECT chat_peer, topic_id, message_id, matched_services, matched_markers, matched_keywords, message_date_utc
+            FROM seen_messages
+            WHERE alerted_batch_id IS NULL
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        rows = []
+        for r in cur.fetchall():
+            rows.append(
+                {
+                    "chat_peer": r["chat_peer"],
+                    "topic_id": r["topic_id"],
+                    "message_id": r["message_id"],
+                    "services": json.loads(r["matched_services"] or "[]"),
+                    "markers": json.loads(r["matched_markers"] or "[]"),
+                    "keywords": json.loads(r["matched_keywords"] or "[]"),
+                    "message_date_utc": r["message_date_utc"],
+                }
+            )
+        return rows
 
     def create_batch(self, window_start_utc: datetime, window_end_utc: datetime, items_count: int) -> int:
         now_iso = datetime.now(timezone.utc).isoformat()
