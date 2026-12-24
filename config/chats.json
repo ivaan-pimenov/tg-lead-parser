@@ -8,7 +8,7 @@
     },
     {
       "name": "Muine/Муйне",
-      "peer": "muine",
+      "peer": "@muine",
       "topic_id": null,
       "enabled": true
     }

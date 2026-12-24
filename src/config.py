@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     db_path: Path = Path("data/parser.sqlite3")
     log_level: str = "INFO"
 
+    notify_on_empty_run: bool = True
+    empty_notify_silent: bool = True
+    empty_notify_interval_minutes: int = 60
+
 
 class ChatTarget(BaseModel):
     name: str

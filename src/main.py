@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -22,6 +22,8 @@ from src.filters import AlertCandidate, FilterMatch, LeadFilter, build_digest_me
 from src.schedule import compute_lookback_cutoff, is_within_active_window, local_now
 
 logger = logging.getLogger("tg_lead_parser")
+
+EMPTY_NOTIFY_KEY = "last_empty_notify_utc"
 
 
 def _parse_peer(peer: str | int) -> str | int:
@@ -232,11 +234,30 @@ async def _scan_chat_messages(
             return []
 
 
+def _build_empty_run_message(
+    *,
+    now_local: datetime,
+    cutoff_local: datetime,
+    chats_total: int,
+    failed_chats: list[str],
+) -> str:
+    window_str = f"{cutoff_local.strftime('%H:%M')}–{now_local.strftime('%H:%M')}"
+    lines = [
+        "<b>Парсер отработал: новых заявок нет</b>",
+        f"Время: {now_local.strftime('%Y-%m-%d %H:%M %Z')}",
+        f"Окно: {window_str} | Чатов проверено: {chats_total}",
+    ]
+    if failed_chats:
+        lines.append(f"Ошибки в чатах ({len(failed_chats)}): {', '.join(failed_chats)}")
+    return "\n".join(lines)
+
+
 async def send_bot_messages(
     bot_token: str,
     chat_id: int,
     texts: list[str],
     *,
+    disable_notification: bool = False,
     max_retries: int = 4,
 ) -> None:
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -249,6 +270,7 @@ async def send_bot_messages(
                         "chat_id": chat_id,
                         "text": text,
                         "parse_mode": "HTML",
+                        "disable_notification": disable_notification,
                         "link_preview_options": {"is_disabled": True},
                     },
                 )
@@ -397,6 +419,46 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
     to_send = fresh_candidates + retry_candidates
     if not to_send:
         logger.info("No new matches in window")
+        notify_empty = getattr(settings, "notify_on_empty_run", True)
+        silent_empty = getattr(settings, "empty_notify_silent", True)
+        interval_minutes = max(0, int(getattr(settings, "empty_notify_interval_minutes", 60)))
+        empty_notify_interval = timedelta(minutes=interval_minutes)
+        now_utc = now.astimezone(timezone.utc)
+
+        should_send_empty = notify_empty
+        if should_send_empty and not failed_chats and interval_minutes > 0:
+            last_raw = storage.get_state(EMPTY_NOTIFY_KEY)
+            if last_raw:
+                try:
+                    last_dt = datetime.fromisoformat(last_raw)
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    if now_utc - last_dt < empty_notify_interval:
+                        should_send_empty = False
+                        logger.info(
+                            "Skipping empty-run notification (throttled, last sent at %s)",
+                            last_dt.isoformat(),
+                        )
+                except ValueError:
+                    logger.warning("Invalid %s value in runtime_state: %r", EMPTY_NOTIFY_KEY, last_raw)
+
+        if should_send_empty:
+            empty_msg = _build_empty_run_message(
+                now_local=now,
+                cutoff_local=cutoff_local,
+                chats_total=len(enabled_chats),
+                failed_chats=failed_chats,
+            )
+            try:
+                await send_bot_messages(
+                    settings.alert_bot_token,
+                    settings.alert_target_user_id,
+                    [empty_msg],
+                    disable_notification=silent_empty,
+                )
+                storage.set_state(EMPTY_NOTIFY_KEY, now_utc.isoformat())
+            except Exception:
+                logger.exception("Failed to send empty-run notification")
         return
 
     digests = build_digest_messages(to_send)

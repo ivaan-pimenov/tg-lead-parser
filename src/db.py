@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS alert_batches (
     created_at_utc TEXT NOT NULL,
     sent_at_utc TEXT
 );
+
+CREATE TABLE IF NOT EXISTS runtime_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
 """
 
 
@@ -158,6 +164,28 @@ class Storage:
             self.conn.execute(
                 "UPDATE alert_batches SET status = 'failed', error_message = ? WHERE id = ?",
                 (error_message[:1000], batch_id),
+            )
+
+    def get_state(self, key: str) -> str | None:
+        cur = self.conn.execute(
+            "SELECT value FROM runtime_state WHERE key = ? LIMIT 1",
+            (key,),
+        )
+        row = cur.fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_state(self, key: str, value: str) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO runtime_state (key, value, updated_at_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (key, value, now_iso),
             )
 
     def close(self) -> None:
