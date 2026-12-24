@@ -1,15 +1,15 @@
 {
   "chats": [
     {
-      "name": "Услуги и объявления (пример)",
-      "peer": "@example_public_channel",
-      "topic_id": null,
+      "name": "Женский Вьетнам",
+      "peer": "@Fem_Vietnam",
+      "topic_id": -1001827037015,
       "enabled": true
     },
     {
-      "name": "Форум с топиками (пример)",
-      "peer": -1001234567890,
-      "topic_id": 42,
+      "name": "Muine/Муйне",
+      "peer": "muine",
+      "topic_id": null,
       "enabled": true
     }
   ]

@@ -2,11 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
+from typing import Any
 
 import httpx
 from telethon import TelegramClient
+from telethon.errors import (
+    ChannelPrivateError,
+    ChatAdminRequiredError,
+    FloodWaitError,
+    RPCError,
+    UserBannedInChannelError,
+)
+from telethon.tl.types import Message, PeerChannel, User
 
-from src.config import Settings, load_chats_config, load_keywords_config
+from src.config import ChatTarget, Settings, load_chats_config, load_keywords_config
 from src.db import Storage
 from src.filters import AlertCandidate, LeadFilter, build_digest_messages
 from src.schedule import compute_lookback_cutoff, is_within_active_window, local_now
@@ -14,19 +24,231 @@ from src.schedule import compute_lookback_cutoff, is_within_active_window, local
 logger = logging.getLogger("tg_lead_parser")
 
 
-async def send_bot_messages(bot_token: str, chat_id: int, texts: list[str]) -> None:
+def _parse_peer(peer: str | int) -> str | int:
+    if isinstance(peer, int):
+        return peer
+    stripped = peer.strip()
+    if stripped.startswith("-100") and stripped[1:].isdigit():
+        return int(stripped)
+    if stripped.isdigit():
+        return int(stripped)
+    return stripped.lstrip("@") if stripped.startswith("@") else stripped
+
+
+def _extract_topic_id(message: Message) -> int | None:
+    """Определяет ID топика (forum topic) для сообщения в супергруппе."""
+    reply = getattr(message, "reply_to", None)
+    if reply is None:
+        return None
+    if getattr(reply, "forum_topic", False):
+        top_id = getattr(reply, "reply_to_top_id", None)
+        if top_id is not None:
+            return int(top_id)
+        msg_id = getattr(reply, "reply_to_msg_id", None)
+        if msg_id is not None:
+            return int(msg_id)
+    top_id = getattr(reply, "reply_to_top_id", None)
+    return int(top_id) if top_id is not None else None
+
+
+def _extract_internal_channel_id(entity: Any, fallback_peer: str | int) -> str | None:
+    """Возвращает внутренний ID канала/супергруппы без префикса -100 для ссылок t.me/c/..."""
+    entity_id = getattr(entity, "id", None)
+    if entity_id is not None:
+        return str(abs(int(entity_id)))
+    if isinstance(fallback_peer, int):
+        raw = str(fallback_peer)
+        if raw.startswith("-100"):
+            return raw[4:]
+        return str(abs(fallback_peer))
+    return None
+
+
+def build_message_url(
+    entity: Any,
+    fallback_peer: str | int,
+    message_id: int,
+    topic_id: int | None = None,
+) -> str:
+    username = getattr(entity, "username", None)
+    if username:
+        if topic_id is not None:
+            return f"https://t.me/{username}/{topic_id}/{message_id}"
+        return f"https://t.me/{username}/{message_id}"
+
+    internal_id = _extract_internal_channel_id(entity, fallback_peer)
+    if internal_id:
+        if topic_id is not None:
+            return f"https://t.me/c/{internal_id}/{topic_id}/{message_id}"
+        return f"https://t.me/c/{internal_id}/{message_id}"
+
+    return f"tg://openmessage?peer={fallback_peer}&message_id={message_id}"
+
+
+async def _fetch_entity_with_flood_guard(
+    client: TelegramClient,
+    peer: str | int,
+    max_retries: int = 3,
+) -> Any:
+    parsed = _parse_peer(peer)
+    for attempt in range(1, max_retries + 1):
+        try:
+            return await client.get_entity(parsed)
+        except FloodWaitError as exc:
+            wait_seconds = int(exc.seconds) + 2
+            logger.warning(
+                "FloodWaitError on get_entity(%s): sleeping %ss (attempt %s/%s)",
+                peer,
+                wait_seconds,
+                attempt,
+                max_retries,
+            )
+            await asyncio.sleep(wait_seconds)
+    raise RuntimeError(f"Failed to resolve entity for {peer} after {max_retries} retries")
+
+
+async def _scan_chat_messages(
+    client: TelegramClient,
+    chat: ChatTarget,
+    cutoff_utc: datetime,
+    lead_filter: LeadFilter,
+    max_flood_retries: int = 3,
+) -> list[AlertCandidate]:
+    entity = await _fetch_entity_with_flood_guard(
+        client, chat.peer, max_retries=max_flood_retries
+    )
+    if isinstance(entity, User):
+        logger.warning("Peer %s resolved to User, skipping chat scan", chat.name)
+        return []
+
+    chat_peer_key = str(
+        f"-100{entity.id}"
+        if getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False)
+        else chat.peer
+    )
+
+    found: list[AlertCandidate] = []
+    retries = 0
+
+    while True:
+        try:
+            iter_kwargs: dict[str, Any] = {
+                "offset_date": cutoff_utc,
+                "reverse": True,
+                "limit": 300,
+            }
+            if chat.topic_id is not None:
+                iter_kwargs["reply_to"] = chat.topic_id
+
+            found.clear()
+            async for msg in client.iter_messages(entity, **iter_kwargs):
+                if not isinstance(msg, Message):
+                    continue
+                msg_dt = msg.date
+                if msg_dt is not None:
+                    if msg_dt.tzinfo is None:
+                        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                    if msg_dt < cutoff_utc:
+                        continue
+
+                msg_topic_id = _extract_topic_id(msg)
+                if chat.topic_id is not None:
+                    # Страховка: если сервер вернул сообщения вне запрошенного топика
+                    if msg_topic_id not in (chat.topic_id, msg.id):
+                        continue
+
+                text = msg.message or ""
+                match = lead_filter.evaluate(text)
+                if match is None:
+                    continue
+
+                url = build_message_url(
+                    entity=entity,
+                    fallback_peer=chat.peer,
+                    message_id=msg.id,
+                    topic_id=msg_topic_id or chat.topic_id,
+                )
+                found.append(
+                    AlertCandidate(
+                        chat_name=chat.name,
+                        chat_peer=chat_peer_key,
+                        topic_id=msg_topic_id or chat.topic_id,
+                        message_id=msg.id,
+                        message_url=url,
+                        text=text,
+                        match=match,
+                        message_date_utc=msg_dt,
+                    )
+                )
+            return found
+
+        except FloodWaitError as exc:
+            retries += 1
+            if retries > max_flood_retries:
+                logger.error(
+                    "FloodWaitError exceeded retries for chat '%s' (%s)",
+                    chat.name,
+                    chat.peer,
+                )
+                return []
+            wait_seconds = int(exc.seconds) + 2
+            logger.warning(
+                "FloodWaitError reading '%s': sleeping %ss (retry %s/%s)",
+                chat.name,
+                wait_seconds,
+                retries,
+                max_flood_retries,
+            )
+            await asyncio.sleep(wait_seconds)
+        except (ChannelPrivateError, ChatAdminRequiredError, UserBannedInChannelError) as exc:
+            logger.warning("Access denied for '%s' (%s): %s", chat.name, chat.peer, exc)
+            return []
+        except RPCError as exc:
+            logger.error("Telegram RPCError for '%s' (%s): %s", chat.name, chat.peer, exc)
+            return []
+
+
+async def send_bot_messages(
+    bot_token: str,
+    chat_id: int,
+    texts: list[str],
+    *,
+    max_retries: int = 4,
+) -> None:
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     async with httpx.AsyncClient(timeout=20.0) as client:
         for text in texts:
-            resp = await client.post(
-                url,
-                json={
-                    "chat_id": chat_id,
-                    "text": text,
-                    "disable_web_page_preview": True,
-                },
-            )
-            resp.raise_for_status()
+            for attempt in range(1, max_retries + 1):
+                resp = await client.post(
+                    url,
+                    json={
+                        "chat_id": chat_id,
+                        "text": text,
+                        "parse_mode": "HTML",
+                        "link_preview_options": {"is_disabled": True},
+                    },
+                )
+                if resp.status_code == 429:
+                    retry_after = 5
+                    try:
+                        payload = resp.json()
+                        retry_after = int(
+                            payload.get("parameters", {}).get("retry_after", 5)
+                        )
+                    except Exception:
+                        pass
+                    logger.warning("Bot API 429: sleeping %ss (attempt %s)", retry_after, attempt)
+                    await asyncio.sleep(retry_after + 1)
+                    continue
+
+                if resp.status_code >= 500 and attempt < max_retries:
+                    backoff = 2**attempt
+                    logger.warning("Bot API %s: retrying in %ss", resp.status_code, backoff)
+                    await asyncio.sleep(backoff)
+                    continue
+
+                resp.raise_for_status()
+                break
 
 
 async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter) -> None:
@@ -39,11 +261,12 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
         logger.info("Outside active window (%s), skipping poll", now.isoformat())
         return
 
-    cutoff = compute_lookback_cutoff(
+    cutoff_local = compute_lookback_cutoff(
         now,
         poll_interval_minutes=settings.poll_interval_minutes,
         buffer_minutes=settings.lookback_buffer_minutes,
     )
+    cutoff_utc = cutoff_local.astimezone(timezone.utc)
     chats_cfg = load_chats_config(settings.chats_config_path)
 
     client = TelegramClient(
@@ -54,12 +277,17 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
 
     candidates: list[AlertCandidate] = []
     async with client:
-        for chat in chats_cfg.chats:
-            if not chat.enabled:
-                continue
-            # Следующий шаг: iter_messages с offset_date=cutoff, фильтрация по reply_to/topic_id,
-            # сборка t.me ссылки и запись в candidates.
-            logger.debug("Prepared chat %s (topic=%s, cutoff=%s)", chat.peer, chat.topic_id, cutoff)
+        enabled_chats = [c for c in chats_cfg.chats if c.enabled]
+        for idx, chat in enumerate(enabled_chats):
+            chat_hits = await _scan_chat_messages(
+                client=client,
+                chat=chat,
+                cutoff_utc=cutoff_utc,
+                lead_filter=lead_filter,
+            )
+            candidates.extend(chat_hits)
+            if idx < len(enabled_chats) - 1:
+                await asyncio.sleep(1.5)
 
     fresh_candidates: list[AlertCandidate] = []
     for item in candidates:
@@ -72,7 +300,7 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
             services=item.match.services,
             markers=item.match.markers,
             keywords=item.match.keywords,
-            message_date_utc=None,
+            message_date_utc=item.message_date_utc,
         )
         if inserted:
             fresh_candidates.append(item)
@@ -82,13 +310,14 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
         return
 
     digests = build_digest_messages(fresh_candidates)
-    batch_id = storage.create_batch(cutoff, now, len(fresh_candidates))
+    batch_id = storage.create_batch(cutoff_utc, now.astimezone(timezone.utc), len(fresh_candidates))
     try:
         await send_bot_messages(settings.alert_bot_token, settings.alert_target_user_id, digests)
         storage.mark_batch_sent(
             batch_id,
             [(c.chat_peer, c.message_id) for c in fresh_candidates],
         )
+        logger.info("Sent batch #%s with %s matches", batch_id, len(fresh_candidates))
     except Exception as exc:
         storage.mark_batch_failed(batch_id, str(exc))
         raise

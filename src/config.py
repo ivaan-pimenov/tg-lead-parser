@@ -53,7 +53,7 @@ class KeywordsConfig(BaseModel):
     matching: MatchingConfig = Field(default_factory=MatchingConfig)
 
 
-def _load_json(path: Path, model_class: type[BaseModel]) -> BaseModel:
+def _load_json(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as f:
         return json.load(f)
 
