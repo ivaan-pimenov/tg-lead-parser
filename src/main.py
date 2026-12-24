@@ -14,7 +14,7 @@ from telethon.errors import (
     RPCError,
     UserBannedInChannelError,
 )
-from telethon.tl.types import Message, PeerChannel, User
+from telethon.tl.types import Message, User
 
 from src.config import ChatTarget, Settings, load_chats_config, load_keywords_config
 from src.db import Storage
@@ -127,6 +127,18 @@ async def _scan_chat_messages(
         else chat.peer
     )
 
+    valid_topic_id: int | None = None
+    if chat.topic_id is not None:
+        if chat.topic_id > 0:
+            valid_topic_id = chat.topic_id
+        else:
+            logger.warning(
+                "Invalid topic_id=%s for chat '%s' (%s); scanning without reply_to",
+                chat.topic_id,
+                chat.name,
+                chat.peer,
+            )
+
     found: list[AlertCandidate] = []
     retries = 0
 
@@ -137,8 +149,8 @@ async def _scan_chat_messages(
                 "reverse": True,
                 "limit": 300,
             }
-            if chat.topic_id is not None:
-                iter_kwargs["reply_to"] = chat.topic_id
+            if valid_topic_id is not None:
+                iter_kwargs["reply_to"] = valid_topic_id
 
             found.clear()
             async for msg in client.iter_messages(entity, **iter_kwargs):
@@ -152,9 +164,9 @@ async def _scan_chat_messages(
                         continue
 
                 msg_topic_id = _extract_topic_id(msg)
-                if chat.topic_id is not None:
+                if valid_topic_id is not None:
                     # Страховка: если сервер вернул сообщения вне запрошенного топика
-                    if msg_topic_id not in (chat.topic_id, msg.id):
+                    if msg_topic_id not in (valid_topic_id, msg.id):
                         continue
 
                 text = msg.message or ""
@@ -162,17 +174,18 @@ async def _scan_chat_messages(
                 if match is None:
                     continue
 
+                effective_topic_id = msg_topic_id or valid_topic_id
                 url = build_message_url(
                     entity=entity,
                     fallback_peer=chat.peer,
                     message_id=msg.id,
-                    topic_id=msg_topic_id or chat.topic_id,
+                    topic_id=effective_topic_id,
                 )
                 found.append(
                     AlertCandidate(
                         chat_name=chat.name,
                         chat_peer=chat_peer_key,
-                        topic_id=msg_topic_id or chat.topic_id,
+                        topic_id=effective_topic_id,
                         message_id=msg.id,
                         message_url=url,
                         text=text,
@@ -276,18 +289,54 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
     )
 
     candidates: list[AlertCandidate] = []
+    failed_chats: list[str] = []
+    enabled_chats = [c for c in chats_cfg.chats if c.enabled]
+
     async with client:
-        enabled_chats = [c for c in chats_cfg.chats if c.enabled]
         for idx, chat in enumerate(enabled_chats):
-            chat_hits = await _scan_chat_messages(
-                client=client,
-                chat=chat,
-                cutoff_utc=cutoff_utc,
-                lead_filter=lead_filter,
-            )
-            candidates.extend(chat_hits)
+            try:
+                chat_hits = await _scan_chat_messages(
+                    client=client,
+                    chat=chat,
+                    cutoff_utc=cutoff_utc,
+                    lead_filter=lead_filter,
+                )
+                candidates.extend(chat_hits)
+            except FloodWaitError as exc:
+                logger.warning(
+                    "FloodWaitError on chat '%s' (peer=%s): wait %ss",
+                    chat.name,
+                    chat.peer,
+                    exc.seconds,
+                )
+                failed_chats.append(chat.name)
+            except (ChannelPrivateError, ChatAdminRequiredError, UserBannedInChannelError) as exc:
+                logger.warning(
+                    "No access to chat '%s' (peer=%s): %s",
+                    chat.name,
+                    chat.peer,
+                    exc,
+                )
+                failed_chats.append(chat.name)
+            except Exception:
+                logger.exception(
+                    "Failed to scan chat '%s' (peer=%s, topic_id=%s)",
+                    chat.name,
+                    chat.peer,
+                    chat.topic_id,
+                )
+                failed_chats.append(chat.name)
+
             if idx < len(enabled_chats) - 1:
                 await asyncio.sleep(1.5)
+
+    if failed_chats:
+        logger.warning(
+            "Scan summary: %s/%s chats failed (%s)",
+            len(failed_chats),
+            len(enabled_chats),
+            ", ".join(failed_chats),
+        )
 
     fresh_candidates: list[AlertCandidate] = []
     for item in candidates:
