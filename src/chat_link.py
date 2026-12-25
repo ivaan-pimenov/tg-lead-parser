@@ -22,6 +22,9 @@ Kind = Literal["username", "internal", "invite", "unknown"]
 
 @dataclass(frozen=True)
 class ParsedChatLink:
+    """
+    Результат разбора ссылки: вид (username/internal/invite), адрес и опциональный топик/сообщение.
+    """
     kind: Kind
     # Для username: "@name"; для internal: "-100<id>"; для invite: хэш приглашения.
     peer_hint: str | None
@@ -43,10 +46,16 @@ def extract_first_link(text: str) -> str | None:
 
 
 def _is_num(segment: str) -> bool:
+    """
+    True, если сегмент пути ссылки состоит только из цифр.
+    """
     return segment.isdigit()
 
 
 def parse_chat_link(raw: str) -> ParsedChatLink:
+    """
+    Разбирает t.me-ссылку, tg://resolve или @username в ParsedChatLink.
+    """
     if not raw:
         return ParsedChatLink(kind="unknown", peer_hint=None, raw=raw)
     raw = raw.strip().rstrip(")>,.\"'\"")

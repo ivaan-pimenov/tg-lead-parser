@@ -27,6 +27,9 @@ EMPTY_NOTIFY_KEY = "last_empty_notify_utc"
 
 
 def _parse_peer(peer: str | int) -> str | int:
+    """
+    Преобразует peer из конфига в то, что понимает Telethon: число для id или строка для @username.
+    """
     if isinstance(peer, int):
         return peer
     stripped = peer.strip()
@@ -72,6 +75,9 @@ def build_message_url(
     message_id: int,
     topic_id: int | None = None,
 ) -> str:
+    """
+    Собирает человеческую ссылку на сообщение: по username или по внутреннему id.
+    """
     username = getattr(entity, "username", None)
     if username:
         if topic_id is not None:
@@ -92,6 +98,9 @@ async def _fetch_entity_with_flood_guard(
     peer: str | int,
     max_retries: int = 3,
 ) -> Any:
+    """
+    get_entity с повторными попытками при FloodWait (ждёт время, указанное Telegram).
+    """
     parsed = _parse_peer(peer)
     for attempt in range(1, max_retries + 1):
         try:
@@ -117,6 +126,9 @@ async def _scan_chat_messages(
     max_flood_retries: int = 3,
     max_messages: int = 1500,
 ) -> list[AlertCandidate]:
+    """
+    Проходит сообщения одного чата от новых к старым до нижней границы окна и возвращает совпадения фильтра.
+    """
     entity = await _fetch_entity_with_flood_guard(
         client, chat.peer, max_retries=max_flood_retries
     )
@@ -241,6 +253,9 @@ def _build_empty_run_message(
     chats_total: int,
     failed_chats: list[str],
 ) -> str:
+    """
+    Текст алерта «за проход ничего не найдено» с окном и списком недоступных чатов.
+    """
     window_str = f"{cutoff_local.strftime('%H:%M')}–{now_local.strftime('%H:%M')}"
     lines = [
         "<b>Парсер отработал: новых заявок нет</b>",
@@ -260,6 +275,9 @@ async def send_bot_messages(
     disable_notification: bool = False,
     max_retries: int = 4,
 ) -> None:
+    """
+    Отправляет список HTML-сообщений через Bot API, с повторами при 429 и 5xx.
+    """
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     async with httpx.AsyncClient(timeout=20.0) as client:
         for text in texts:
@@ -298,6 +316,9 @@ async def send_bot_messages(
 
 
 async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter) -> None:
+    """
+    Один проход парсера: по всем включённым чатам, дедупликация через БД, отправка дайджеста (или «пустого» алерта).
+    """
     now = local_now(settings.timezone)
     if not is_within_active_window(
         now,
@@ -480,6 +501,9 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
 
 
 def main() -> None:
+    """
+    Точка входа: читает настройки и конфиги, запускает один проход run_once().
+    """
     settings = Settings()
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),

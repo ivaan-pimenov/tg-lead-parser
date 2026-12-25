@@ -30,6 +30,9 @@ def normalize_peer_key(peer: str | int) -> str:
 
 
 def is_duplicate(cfg: ChatsConfig, peer: str | int, topic_id: int | None) -> bool:
+    """
+    True, если в конфиге уже есть запись с таким peer и topic_id.
+    """
     key = normalize_peer_key(peer)
     return any(
         normalize_peer_key(chat.peer) == key and chat.topic_id == topic_id
@@ -67,4 +70,7 @@ def append_chat(
 
 
 def load_chats_for_display(path: Path) -> ChatsConfig:
+    """
+    Загружает chats.json для показа пользователю (обёртка над load_chats_config).
+    """
     return load_chats_config(path)

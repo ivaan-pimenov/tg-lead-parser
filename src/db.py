@@ -51,13 +51,23 @@ CREATE TABLE IF NOT EXISTS runtime_state (
 
 
 class Storage:
+    """
+    Хранилище на SQLite: уже виденные совпадения, батчи алертов и служебное состояние.
+        Работает в режиме WAL, чтобы чтение и запись не блокировали друг друга.
+    """
     def __init__(self, db_path: Path) -> None:
+        """
+        Открывает (или создаёт) базу по пути db_path и включает WAL-режим.
+        """
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
 
     def init_schema(self) -> None:
+        """
+        Создаёт таблицы, если их нет, и достраивает новые колонки в существующих базах.
+        """
         with self.conn:
             self.conn.executescript(SCHEMA_SQL)
         # Миграция для уже созданных БД: добавляем колонки, которых не было
@@ -69,6 +79,9 @@ class Storage:
                     self.conn.execute(f"ALTER TABLE seen_messages ADD COLUMN {column} TEXT")
 
     def is_already_seen(self, chat_peer: str, message_id: int) -> bool:
+        """
+        True, если сообщение (chat_peer, message_id) уже записывалось раньше.
+        """
         cur = self.conn.execute(
             "SELECT 1 FROM seen_messages WHERE chat_peer = ? AND message_id = ? LIMIT 1",
             (chat_peer, message_id),
@@ -88,6 +101,10 @@ class Storage:
         message_text: str | None = None,
         message_url: str | None = None,
     ) -> bool:
+        """
+        Сохраняет найденную заявку. Возвращает True только для впервые увиденных сообщений
+            (повторные записи игнорируются UNIQUE-ограничением).
+        """
         now_iso = datetime.now(timezone.utc).isoformat()
         msg_iso = message_date_utc.astimezone(timezone.utc).isoformat() if message_date_utc else None
         with self.conn:
@@ -116,6 +133,9 @@ class Storage:
             return cur.rowcount > 0
 
     def get_unsent_matches(self, limit: int = 500) -> list[dict[str, Any]]:
+        """
+        Неотправленные совпадения (ещё без батча) по возрастанию id, с текстом и ссылкой.
+        """
         cur = self.conn.execute(
             """
             SELECT chat_peer, topic_id, message_id, matched_services, matched_markers, matched_keywords, message_text, message_url, message_date_utc
@@ -144,6 +164,9 @@ class Storage:
         return rows
 
     def create_batch(self, window_start_utc: datetime, window_end_utc: datetime, items_count: int) -> int:
+        """
+        Создаёт запись о батче алертов со статусом pending и возвращает его id.
+        """
         now_iso = datetime.now(timezone.utc).isoformat()
         with self.conn:
             cur = self.conn.execute(
@@ -163,6 +186,9 @@ class Storage:
             return int(cur.lastrowid)
 
     def mark_batch_sent(self, batch_id: int, message_keys: list[tuple[str, int]]) -> None:
+        """
+        Отмечает батч отправленным и привязывает к нему все его сообщения.
+        """
         now_iso = datetime.now(timezone.utc).isoformat()
         with self.conn:
             self.conn.execute(
@@ -175,6 +201,9 @@ class Storage:
             )
 
     def mark_batch_failed(self, batch_id: int, error_message: str) -> None:
+        """
+        Отмечает батч неудачным и сохраняет текст ошибки (до 1000 символов).
+        """
         with self.conn:
             self.conn.execute(
                 "UPDATE alert_batches SET status = 'failed', error_message = ? WHERE id = ?",
@@ -182,6 +211,9 @@ class Storage:
             )
 
     def get_state(self, key: str) -> str | None:
+        """
+        Читает значение служебного ключа из runtime_state (None, если ключа нет).
+        """
         cur = self.conn.execute(
             "SELECT value FROM runtime_state WHERE key = ? LIMIT 1",
             (key,),
@@ -190,6 +222,9 @@ class Storage:
         return str(row["value"]) if row is not None else None
 
     def set_state(self, key: str, value: str) -> None:
+        """
+        Записывает значение служебного ключа, перезаписывая старое.
+        """
         now_iso = datetime.now(timezone.utc).isoformat()
         with self.conn:
             self.conn.execute(
@@ -204,4 +239,7 @@ class Storage:
             )
 
     def close(self) -> None:
+        """
+        Закрывает соединение с SQLite.
+        """
         self.conn.close()

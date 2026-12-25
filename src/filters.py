@@ -17,6 +17,9 @@ SERVICE_LABELS_RU: dict[str, str] = {
 
 @dataclass(frozen=True)
 class FilterMatch:
+    """
+    Результат успешного срабатывания фильтра: какие услуги, маркеры и ключевые слова нашлись.
+    """
     services: list[str]
     markers: list[str]
     keywords: list[str]
@@ -24,6 +27,9 @@ class FilterMatch:
 
 @dataclass(frozen=True)
 class AlertCandidate:
+    """
+    Сообщение-заявка для алерта: где найдено, ссылка, текст и совпадение фильтра.
+    """
     chat_name: str
     chat_peer: str
     topic_id: int | None
@@ -35,7 +41,11 @@ class AlertCandidate:
 
 
 class LeadFilter:
+    """
+    Фильтр заявок: текст годится, только если есть услуга + маркер запроса и нет стоп-слова.
+    """
     def __init__(self, config: KeywordsConfig) -> None:
+        """Компилирует все фразы конфига (маркеры, услуги, стоп-слова) в регулярные выражения один раз."""
         self.config = config
         self._stop_patterns = [self._compile_phrase(p) for p in config.stop_words if p.strip()]
         self._marker_patterns = [
@@ -47,6 +57,9 @@ class LeadFilter:
         }
 
     def normalize(self, text: str) -> str:
+        """
+        Приводит текст к виду для сравнения: «ё»->«е», единый пробел, нижний регистр.
+        """
         normalized = text
         if self.config.matching.normalize_yo:
             normalized = normalized.replace("ё", "е").replace("Ё", "Е")
@@ -56,6 +69,9 @@ class LeadFilter:
         return normalized
 
     def _compile_phrase(self, phrase: str) -> re.Pattern[str]:
+        """
+        Компилирует фразу в регулярное выражение с границами слова, чтобы «маник» не цеплялся к «маникюру» вперемешку.
+        """
         norm = self.normalize(phrase)
         escaped = re.escape(norm)
         pattern = rf"(?<!\w){escaped}(?!\w)"
@@ -63,6 +79,9 @@ class LeadFilter:
         return re.compile(pattern, flags)
 
     def evaluate(self, raw_text: str | None) -> FilterMatch | None:
+        """
+        Проверяет текст: возвращает FilterMatch при совпадении, иначе None.
+        """
         if not raw_text or not raw_text.strip():
             return None
 
@@ -114,6 +133,9 @@ def deduplicate_candidates(candidates: list[AlertCandidate]) -> list[AlertCandid
 
 
 def _format_services(services: list[str]) -> str:
+    """
+    Переводит ключи услуг (manicure, ...) в русские подписи для алерта.
+    """
     return ", ".join(SERVICE_LABELS_RU.get(s, s) for s in services)
 
 

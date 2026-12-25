@@ -49,6 +49,9 @@ GET_UPDATES_TIMEOUT = 30
 
 @dataclass
 class ChatCandidate:
+    """
+    Данные о чате на проверке: название, peer, тип, число участников и топик.
+    """
     name: str
     peer: str | int
     topic_id: int | None = None
@@ -59,6 +62,9 @@ class ChatCandidate:
 
 @dataclass
 class PendingEntry:
+    """
+    Ожидающее подтверждение добавление: исходная ссылка, кандидат или запрос на присоединение по приглашению.
+    """
     source_url: str
     created_at_utc: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
@@ -71,6 +77,9 @@ class PendingEntry:
 # ---------------------------------------------------------------- pending I/O
 
 def _load_pending() -> dict[str, PendingEntry]:
+    """
+    Читает ожидающие добавления из data/pending_chats.json (пустой словарь, если файла нет).
+    """
     if not PENDING_FILE.exists():
         return {}
     try:
@@ -92,6 +101,9 @@ def _load_pending() -> dict[str, PendingEntry]:
 
 
 def _save_pending(pending: dict[str, PendingEntry]) -> None:
+    """
+    Атомарно сохраняет ожидающие добавления в data/pending_chats.json.
+    """
     PENDING_FILE.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         key: {
@@ -111,10 +123,17 @@ def _save_pending(pending: dict[str, PendingEntry]) -> None:
 # ---------------------------------------------------------------- Bot API
 
 class BotApi:
+    """
+    Тонкий клиент Bot API на httpx: отправка сообщений, ответы на callback-запросы и getUpdates.
+    """
     def __init__(self, token: str) -> None:
+        """Сохраняет базовый URL Bot API для этого токена."""
         self.base = f"https://api.telegram.org/bot{token}"
 
     async def _post(self, method: str, payload: dict[str, Any], *, timeout: float = 20.0) -> dict[str, Any]:
+        """
+        POST-запрос к одному методу Bot API с проверкой поля ok.
+        """
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(f"{self.base}/{method}", json=payload)
             resp.raise_for_status()
@@ -130,6 +149,9 @@ class BotApi:
         *,
         reply_markup: dict[str, Any] | None = None,
     ) -> None:
+        """
+        Отправляет сообщение пользователю (необязательно — с inline-клавиатурой).
+        """
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
@@ -141,9 +163,15 @@ class BotApi:
         await self._post("sendMessage", payload)
 
     async def answer_callback(self, callback_id: str, text: str | None = None) -> None:
+        """
+        Подтверждает нажатие на inline-кнопку (с необязательным всплывающим текстом).
+        """
         await self._post("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
 
     async def get_updates(self, offset: int, timeout: int = GET_UPDATES_TIMEOUT) -> list[dict[str, Any]]:
+        """
+        Долгий опрос getUpdates: ждёт новые сообщения/нажатия до timeout секунд.
+        """
         result = await self._post(
             "getUpdates",
             {"offset": offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]},
@@ -153,6 +181,9 @@ class BotApi:
 
 
 def _keyboard(*, rows: list[list[tuple[str, str]]]) -> dict[str, Any]:
+    """
+    Собирает inline-клавиатуру из строк (label, callback_data).
+    """
     return {
         "inline_keyboard": [
             [{"text": label, "callback_data": action} for label, action in row] for row in rows
@@ -163,6 +194,9 @@ def _keyboard(*, rows: list[list[tuple[str, str]]]) -> dict[str, Any]:
 # ---------------------------------------------------------------- разрешение сущности
 
 async def _get_entity_with_flood_guard(client: TelegramClient, peer: str | int) -> Any:
+    """
+    get_entity с повторными попытками при FloodWait (до 3 попыток).
+    """
     for attempt in range(1, 4):
         try:
             return await client.get_entity(peer)
@@ -186,6 +220,9 @@ def _canonical_peer(entity: Any, fallback: str | int) -> str | int:
 
 
 def _entity_type(entity: Any) -> str:
+    """
+    Человекочитаемый тип сущности: канал, супергруппа или группа.
+    """
     if isinstance(entity, Channel):
         if getattr(entity, "broadcast", False):
             return "канал"
@@ -198,6 +235,9 @@ def _entity_type(entity: Any) -> str:
 
 
 def _describe_entity(entity: Any, parsed: ParsedChatLink, *, join_hash: str | None = None) -> ChatCandidate:
+    """
+    Превращает сущность Telethon + разобранную ссылку в ChatCandidate для проверки.
+    """
     if isinstance(entity, User):
         raise ValueError("Ссылка ведёт на пользователя, а не на чат/канал.")
     name = getattr(entity, "title", None) or getattr(entity, "username", None) or str(entity.id)
@@ -214,6 +254,9 @@ def _describe_entity(entity: Any, parsed: ParsedChatLink, *, join_hash: str | No
 
 
 def _format_candidate(c: ChatCandidate, source_url: str) -> str:
+    """
+    Формирует HTML-сообщение с данными чата для кнопки «Добавить/Отклонить».
+    """
     lines = [
         "<b>Проверьте перед добавлением:</b>",
         f"Название: <b>{html.escape(c.name)}</b>",
@@ -233,7 +276,11 @@ def _format_candidate(c: ChatCandidate, source_url: str) -> str:
 # ---------------------------------------------------------------- основной цикл
 
 class IntakeBot:
+    """
+    Бот-приёмник: принимает ссылки, показывает их на проверку и пишет в chats.json только по кнопке.
+    """
     def __init__(self, settings: Settings) -> None:
+        """Собирает Bot API и MTProto-клиент из настроек (та же сессия, что у парсера)."""
         self.settings = settings
         self.api = BotApi(settings.alert_bot_token)
         self.client = TelegramClient(
@@ -242,13 +289,22 @@ class IntakeBot:
         self.pending = _load_pending()
 
     def _authorized(self, user_id: int | None) -> bool:
+        """
+        True, только если отправитель — разрешённый пользователь ALERT_TARGET_USER_ID.
+        """
         return user_id == self.settings.alert_target_user_id
 
     def _store_pending(self, chat_id: int, entry: PendingEntry) -> None:
+        """
+        Сохраняет ожидающее добавление для этого chat_id и пишет его на диск.
+        """
         self.pending[str(chat_id)] = entry
         _save_pending(self.pending)
 
     def _drop_pending(self, chat_id: int) -> None:
+        """
+        Удаляет ожидающее добавление для chat_id (после одобрения, отказа или /cancel).
+        """
         if str(chat_id) in self.pending:
             del self.pending[str(chat_id)]
             _save_pending(self.pending)
@@ -256,6 +312,9 @@ class IntakeBot:
     # ----- команды и сообщения -----
 
     async def _handle_command(self, chat_id: int, text: str) -> None:
+        """
+        Обрабатывает команды /start, /help, /list, /pending и /cancel.
+        """
         cmd = text.split()[0].lower().split("@")[0]
         if cmd in ("/start", "/help"):
             await self.api.send_message(
@@ -291,6 +350,9 @@ class IntakeBot:
             await self.api.send_message(chat_id, "\n".join(lines))
 
     async def _handle_link(self, chat_id: int, text: str) -> None:
+        """
+        Разбирает присланную ссылку, разрешает сущность и показывает её на подтверждение.
+        """
         raw = extract_first_link(text)
         if not raw:
             await self.api.send_message(
@@ -341,6 +403,9 @@ class IntakeBot:
         )
 
     async def _handle_callback(self, cb: dict[str, Any]) -> None:
+        """
+        Обрабатывает нажатия inline-кнопок: добавление, отказ, присоединение по приглашению.
+        """
         cb_id = cb.get("id", "")
         user = cb.get("from") or {}
         chat = ((cb.get("message") or {}).get("chat") or {})
@@ -412,6 +477,9 @@ class IntakeBot:
     # ----- цикл -----
 
     async def run(self) -> None:
+        """
+        Главный цикл: держит MTProto-сессию и опрашивает getUpdates, пока процесс жив.
+        """
         async with self.client:
             offset = 0
             logger.info("Chat intake bot started (target user=%s)", self.settings.alert_target_user_id)
@@ -446,6 +514,9 @@ class IntakeBot:
 
 
 def main() -> None:
+    """
+    Точка входа бота: настройки, логирование, запуск цикла IntakeBot.run().
+    """
     settings = Settings()
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),

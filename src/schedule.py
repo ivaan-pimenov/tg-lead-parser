@@ -23,8 +23,14 @@ def compute_lookback_cutoff(
     poll_interval_minutes: int = 15,
     buffer_minutes: int = 5,
 ) -> datetime:
+    """
+    Считает нижнюю границу окна выборки: сейчас минус интервал опроса и буфер.
+    """
     return now_local - timedelta(minutes=poll_interval_minutes + buffer_minutes)
 
 
 def local_now(timezone_name: str) -> datetime:
+    """
+    Текущее время в указанной часовой зоне (например, Asia/Ho_Chi_Minh).
+    """
     return datetime.now(ZoneInfo(timezone_name))
