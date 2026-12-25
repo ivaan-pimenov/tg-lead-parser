@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS seen_messages (
     matched_services TEXT NOT NULL,
     matched_markers TEXT NOT NULL,
     matched_keywords TEXT NOT NULL,
+    message_text TEXT,
+    message_url TEXT,
     message_date_utc TEXT,
     first_seen_at_utc TEXT NOT NULL,
     alerted_batch_id INTEGER,
@@ -58,6 +60,13 @@ class Storage:
     def init_schema(self) -> None:
         with self.conn:
             self.conn.executescript(SCHEMA_SQL)
+        # Миграция для уже созданных БД: добавляем колонки, которых не было
+        # в старых версиях схемы (текст и ссылка нужны для повторной отправки).
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(seen_messages)")}
+        for column in ("message_text", "message_url"):
+            if column not in columns:
+                with self.conn:
+                    self.conn.execute(f"ALTER TABLE seen_messages ADD COLUMN {column} TEXT")
 
     def is_already_seen(self, chat_peer: str, message_id: int) -> bool:
         cur = self.conn.execute(
@@ -76,6 +85,8 @@ class Storage:
         markers: list[str],
         keywords: list[str],
         message_date_utc: datetime | None,
+        message_text: str | None = None,
+        message_url: str | None = None,
     ) -> bool:
         now_iso = datetime.now(timezone.utc).isoformat()
         msg_iso = message_date_utc.astimezone(timezone.utc).isoformat() if message_date_utc else None
@@ -85,9 +96,9 @@ class Storage:
                 INSERT OR IGNORE INTO seen_messages (
                     chat_peer, topic_id, message_id,
                     matched_services, matched_markers, matched_keywords,
-                    message_date_utc, first_seen_at_utc
+                    message_text, message_url, message_date_utc, first_seen_at_utc
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chat_peer,
@@ -96,6 +107,8 @@ class Storage:
                     json.dumps(services, ensure_ascii=False),
                     json.dumps(markers, ensure_ascii=False),
                     json.dumps(keywords, ensure_ascii=False),
+                    message_text,
+                    message_url,
                     msg_iso,
                     now_iso,
                 ),
@@ -105,7 +118,7 @@ class Storage:
     def get_unsent_matches(self, limit: int = 500) -> list[dict[str, Any]]:
         cur = self.conn.execute(
             """
-            SELECT chat_peer, topic_id, message_id, matched_services, matched_markers, matched_keywords, message_date_utc
+            SELECT chat_peer, topic_id, message_id, matched_services, matched_markers, matched_keywords, message_text, message_url, message_date_utc
             FROM seen_messages
             WHERE alerted_batch_id IS NULL
             ORDER BY id ASC
@@ -123,6 +136,8 @@ class Storage:
                     "services": json.loads(r["matched_services"] or "[]"),
                     "markers": json.loads(r["matched_markers"] or "[]"),
                     "keywords": json.loads(r["matched_keywords"] or "[]"),
+                    "message_text": r["message_text"],
+                    "message_url": r["message_url"],
                     "message_date_utc": r["message_date_utc"],
                 }
             )

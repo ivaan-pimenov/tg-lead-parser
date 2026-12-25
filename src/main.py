@@ -383,6 +383,8 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
             markers=item.match.markers,
             keywords=item.match.keywords,
             message_date_utc=item.message_date_utc,
+            message_text=item.text,
+            message_url=item.message_url,
         )
         if inserted:
             fresh_candidates.append(item)
@@ -405,8 +407,10 @@ async def run_once(settings: Settings, storage: Storage, lead_filter: LeadFilter
                 chat_peer=row["chat_peer"],
                 topic_id=row["topic_id"],
                 message_id=row["message_id"],
-                message_url=f"tg://openmessage?peer={row['chat_peer']}&message_id={row['message_id']}",
-                text="(повторная отправка неотправленного совпадения)",
+                # Текст и ссылка берутся из БД, чтобы повторная отправка
+                # показывала исходное сообщение, а не заглушку.
+                message_url=row.get("message_url") or f"tg://openmessage?peer={row['chat_peer']}&message_id={row['message_id']}",
+                text=row.get("message_text") or "(повторная отправка неотправленного совпадения)",
                 match=FilterMatch(
                     services=row["services"],
                     markers=row["markers"],
